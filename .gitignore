@@ -2,3 +2,4 @@ uploads
 img
 .well-known
 */__pycache__
+/tools/file_transfers/

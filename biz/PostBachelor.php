@@ -12,51 +12,55 @@ function pbEuro(float $value): string
 }
 
 /* =========================================================
- * Referenzzeitraum: letzte 6 abgeschlossene Kalendermonate
+ * Referenzzeiträume: letzte 6 Monate und seit Oktober 2026
  * ========================================================= */
 $periodEnd = new DateTimeImmutable('first day of this month 00:00:00');
-$periodStart = $periodEnd->modify('-6 months');
+$sixMonthStart = $periodEnd->modify('-6 months');
+$octoberStart = new DateTimeImmutable('2026-10-01 00:00:00');
+// Beide Zeiträume aus einer gemeinsamen Abfrage bedienen.
+$periodStart = min($sixMonthStart, $octoberStart);
 
 $periodStartSql = $periodStart->format('Y-m-d H:i:s');
 $periodEndSql = $periodEnd->format('Y-m-d H:i:s');
 
 /* =========================================================
- * Sonstige Ausgaben: letzte 6 abgeschlossene Kalendermonate
+ * Sonstige Ausgaben: abgeschlossene Kalendermonate
  *
- * - Negative Buchungen sind Ausgaben (+ in der Ausgabensumme).
- * - Positive Buchungen mindern die Ausgabensumme (Erstattungen etc.),
- *   auch wenn sie in einer ANDEREN Kategorie verbucht wurden.
- * - Ausnahme: Positive Buchungen mit kategorie_id 1 (IT Center)
- *   oder 25 (Familie) bleiben außen vor (Gehalt/Kindergeld werden
- *   separat als Einnahmen angesetzt). Negative Buchungen aus diesen
- *   Kategorien bleiben dagegen als Ausgaben enthalten.
+ * - Ausschließlich negative Buchungen als Ausgaben erfassen.
+ * - Positive Buchungen und Nullbuchungen vollständig ignorieren,
+ *   unabhängig von der Kategorie (auch Erstattungen und Gutschriften).
  * - Miete grundsätzlich ausnehmen, weil die neue Miete separat steht.
  * - TK bei HiWi einbeziehen, bei TV-L ausnehmen (bereits im Netto).
- * - Alle Kategoriesalden addieren, auch positive Salden! Kein HAVING
- *   und kein abs(): sonst würden Gutschriften wieder verloren gehen.
- * - Danach jeweils durch 6 teilen.
+ * - Monatswerte getrennt erfassen (auch Monate ohne Buchungen).
+ * - Durchschnitt je Zeitraum über alle darin abgeschlossenen Monate.
  * ========================================================= */
-$otherSixMonthTotalTvl = 0.0;
-$otherSixMonthTotalHiwi = 0.0;
+$otherExpensesByMonthTvl = [];
+$otherExpensesByMonthHiwi = [];
+$otherMonthLabels = [];
+$monthNames = [
+    1 => 'Januar', 'Februar', 'März', 'April', 'Mai', 'Juni',
+    'Juli', 'August', 'September', 'Oktober', 'November', 'Dezember'
+];
+
+for ($month = $periodStart; $month < $periodEnd; $month = $month->modify('+1 month')) {
+    $monthKey = $month->format('Y-m');
+    $otherExpensesByMonthTvl[$monthKey] = 0.0;
+    $otherExpensesByMonthHiwi[$monthKey] = 0.0;
+    $otherMonthLabels[$monthKey] = $monthNames[(int)$month->format('n')] . ' ' . $month->format('Y');
+}
 $stmtOther = $bizconn->prepare("
     SELECT
+        DATE_FORMAT(t.valutadatum, '%Y-%m') AS expense_month,
         COALESCE(k.name, 'Unkategorisiert') AS category_name,
-        COALESCE(SUM(
-            CASE
-                WHEN t.betrag < 0 THEN -t.betrag
-                WHEN t.betrag > 0
-                     AND (t.kategorie_id IS NULL OR t.kategorie_id NOT IN (1, 25))
-                    THEN -t.betrag
-                ELSE 0
-            END
-        ), 0) AS net_expenses
+        COALESCE(SUM(-t.betrag), 0) AS expenses
     FROM transfers t
     LEFT JOIN kategorien k ON k.id = t.kategorie_id
     WHERE t.valutadatum IS NOT NULL
       AND t.valutadatum >= ?
       AND t.valutadatum < ?
+      AND t.betrag < 0
       AND (k.name IS NULL OR k.name <> 'Miete')
-    GROUP BY COALESCE(k.name, 'Unkategorisiert')
+    GROUP BY DATE_FORMAT(t.valutadatum, '%Y-%m'), COALESCE(k.name, 'Unkategorisiert')
 ");
 
 if ($stmtOther !== false) {
@@ -65,22 +69,53 @@ if ($stmtOther !== false) {
     $resOther = $stmtOther->get_result();
 
     while ($row = $resOther->fetch_assoc()) {
+        $monthKey = (string)$row['expense_month'];
         $categoryName = (string)$row['category_name'];
-        // Nicht absolut setzen: ein Ueberschuss an Erstattungen muss
-        // die Ausgabensumme anderer Kategorien ebenfalls senken.
-        $categoryExpenses = (float)$row['net_expenses'];
+        $categoryExpenses = (float)$row['expenses'];
 
-        $otherSixMonthTotalHiwi += $categoryExpenses;
+        $otherExpensesByMonthHiwi[$monthKey] += $categoryExpenses;
         if ($categoryName !== 'TK') {
-            $otherSixMonthTotalTvl += $categoryExpenses;
+            $otherExpensesByMonthTvl[$monthKey] += $categoryExpenses;
         }
     }
 
     $stmtOther->close();
 }
 
-$otherMonthlyAverageTvl = $otherSixMonthTotalTvl / 6.0;
-$otherMonthlyAverageHiwi = $otherSixMonthTotalHiwi / 6.0;
+// Durchschnitt und Tooltip werden immer aus denselben Monatswerten gebildet.
+function pbExpensePeriod(array $labels, array $tvl, array $hiwi, DateTimeImmutable $start): array
+{
+    $startKey = $start->format('Y-m');
+    $count = 0;
+    $totals = ['tvl' => 0.0, 'hiwi' => 0.0];
+    $lines = ['tvl' => [], 'hiwi' => []];
+
+    foreach ($labels as $key => $label) {
+        if ($key < $startKey) continue;
+        $count++;
+        $totals['tvl'] += $tvl[$key];
+        $totals['hiwi'] += $hiwi[$key];
+        $lines['tvl'][] = $label . ': ' . pbEuro($tvl[$key]);
+        $lines['hiwi'][] = $label . ': ' . pbEuro($hiwi[$key]);
+    }
+
+    return [
+        'months' => $count,
+        'tvl' => [
+            'average' => $count ? round($totals['tvl'] / $count, 2) : 0.0,
+            'tooltip' => implode("\n", $lines['tvl']),
+        ],
+        'hiwi' => [
+            'average' => $count ? round($totals['hiwi'] / $count, 2) : 0.0,
+            'tooltip' => implode("\n", $lines['hiwi']),
+        ],
+    ];
+}
+
+$otherExpensePeriods = [
+    'six' => pbExpensePeriod($otherMonthLabels, $otherExpensesByMonthTvl, $otherExpensesByMonthHiwi, $sixMonthStart),
+    'october' => pbExpensePeriod($otherMonthLabels, $otherExpensesByMonthTvl, $otherExpensesByMonthHiwi, $octoberStart),
+];
 
 /* =========================================================
  * TV-L Entgelttabelle ab 01.03.2027
@@ -387,6 +422,44 @@ require_once __DIR__ . '/../navbar.php';
     white-space: nowrap;
 }
 
+#postBachelorPage .pb-expense-period {
+    display: inline-block;
+    margin: 0 4px 0 0;
+    padding: 0 6px;
+    border: 0;
+    border-radius: 5px;
+    box-shadow: inset 0 0 0 1px var(--primary);
+    background: transparent;
+    color: var(--text);
+    font: inherit;
+    font-size: .85em;
+    font-weight: 700;
+    line-height: 1;
+    vertical-align: baseline;
+    white-space: nowrap;
+    min-width: 10em;
+}
+
+#postBachelorPage .pb-expense-period:hover,
+#postBachelorPage .pb-expense-period[aria-pressed="true"] {
+    background: var(--primary);
+    color: var(--text-light);
+}
+
+#postBachelorPage .pb-expense-period:focus-visible {
+    outline: 2px solid var(--primary);
+    outline-offset: 2px;
+}
+
+#postBachelorPage .pb-expense-period:disabled {
+    opacity: .6;
+    cursor: default;
+}
+
+#postBachelorPage #calcOtherExpensesBasis {
+    white-space: nowrap;
+}
+
 .pb-table .pb-sign {
     width: 34px;
     text-align: center;
@@ -679,11 +752,11 @@ require_once __DIR__ . '/../navbar.php';
                         <td class="pb-money" id="calcWarmRent">—</td>
                         <td>manuell</td>
                     </tr>
-                    <tr>
+                    <tr id="calcOtherExpensesRow" title="<?= htmlspecialchars($otherExpensePeriods['six']['tvl']['tooltip'], ENT_QUOTES, 'UTF-8') ?>">
                         <td>Sonstige bisherige Ausgaben</td>
                         <td class="pb-sign">−</td>
-                        <td class="pb-money" id="calcOtherExpenses"><?= pbEuro($otherMonthlyAverageTvl) ?></td>
-                        <td id="calcOtherExpensesBasis" title="Gutschriften werden gegengerechnet. Positive Buchungen aus IT Center (ID 1) und Familie (ID 25) sind ausgeschlossen.">Ø 6 Monate · saldiert, ohne TK</td>
+                        <td class="pb-money" id="calcOtherExpenses"><?= pbEuro($otherExpensePeriods['six']['tvl']['average']) ?></td>
+                        <td id="calcOtherExpensesBasis"><button type="button" class="pb-expense-period" id="otherExpensePeriod" aria-pressed="false" aria-label="Ausgaben seit Oktober 2026 verwenden" <?= $otherExpensePeriods['october']['months'] === 0 ? 'disabled' : '' ?>>↔ Ø 6 Monate</button><span id="calcOtherExpensesTk">· ohne TK</span></td>
                     </tr>
                     <tr>
                         <td>Pendelkosten</td>
@@ -754,8 +827,8 @@ import { calculate as calculateLohnsteuer } from 'https://cdn.jsdelivr.net/npm/l
 
 const PB_TVL_PRESETS = <?= json_encode($tvlPresets, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES) ?>;
 const PB_PAYROLL = <?= json_encode($payrollParameters, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES) ?>;
-const PB_OTHER_MONTHLY_TVL = <?= json_encode(round($otherMonthlyAverageTvl, 2)) ?>;
-const PB_OTHER_MONTHLY_HIWI = <?= json_encode(round($otherMonthlyAverageHiwi, 2)) ?>;
+const PB_OTHER_PERIODS = <?= json_encode($otherExpensePeriods, JSON_UNESCAPED_UNICODE | JSON_HEX_TAG) ?>;
+let pbOtherPeriod = 'six';
 const PB_COMMUTING = <?= json_encode($commutingParameters, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES) ?>;
 const PB_STORAGE_KEY = 'postBachelorBudget:v8';
 const PB_OLD_STORAGE_KEYS = ['postBachelorBudget:v7', 'postBachelorBudget:v6', 'postBachelorBudget:v5', 'postBachelorBudget:v4', 'postBachelorBudget:v3', 'postBachelorBudget:v2', 'postBachelorBudget:v1'];
@@ -809,8 +882,23 @@ function pbApplyIncomeMode(isHiwi) {
     pbSetText('incomeCardTitle', isHiwi ? 'HiWi Einkommen' : 'TV-L Einkommen');
     pbSetText('incomeOptionsTitle', isHiwi ? 'Einnahmen' : 'Teilzeit');
     pbSetText('calcIncomeHeading', isHiwi ? 'HiWi-Gehalt (netto)' : 'Bruttoeinkommen');
-    pbSetText('calcOtherExpensesBasis',
-        isHiwi ? 'Ø 6 Monate · saldiert, inkl. TK' : 'Ø 6 Monate · saldiert, ohne TK');
+    pbSetText('calcOtherExpensesTk', isHiwi ? '· inkl. TK' : '· ohne TK');
+
+    const periodButton = document.getElementById('otherExpensePeriod');
+    if (periodButton) {
+        const sinceOctober = pbOtherPeriod === 'october';
+        periodButton.textContent = sinceOctober ? '↔ Ø ab Okt. 2026' : '↔ Ø 6 Monate';
+        periodButton.setAttribute('aria-pressed', String(sinceOctober));
+    }
+
+    const otherExpensesRow = document.getElementById('calcOtherExpensesRow');
+    if (otherExpensesRow) {
+        otherExpensesRow.title = pbOtherExpenses(isHiwi).tooltip;
+    }
+}
+
+function pbOtherExpenses(isHiwi) {
+    return PB_OTHER_PERIODS[pbOtherPeriod][isHiwi ? 'hiwi' : 'tvl'];
 }
 
 function pbSetText(id, value) {
@@ -829,6 +917,7 @@ function pbSaveSettings() {
     const state = {
         preset: pbIsHiwi() ? 'hiwi' : `${selectedPreset.group.toLowerCase()}_s${selectedPreset.stage}`,
         salaryStage: pbNumber('salaryStage'),
+        otherExpensePeriod: pbOtherPeriod,
         hiwiSalary: Math.max(0, pbNumber('hiwiSalary')),
         childBenefit: Math.max(0, pbNumber('childBenefit')),
         ftePercent: pbNumber('ftePercent'),
@@ -857,6 +946,8 @@ function pbLoadSettings() {
         if (!raw) return;
 
         const state = JSON.parse(raw);
+        pbOtherPeriod = state.otherExpensePeriod === 'october' && PB_OTHER_PERIODS.october.months > 0
+            ? 'october' : 'six';
         const salaryGroup = document.getElementById('salaryGroup');
         const salaryStage = document.getElementById('salaryStage');
         const fte = document.getElementById('ftePercent');
@@ -1074,7 +1165,8 @@ function pbRecalculate(save = true) {
 
     const warmRent = Math.max(0, pbNumber('warmRent'));
     const commuting = pbCommutingCalculation();
-    const otherMonthly = isHiwi ? PB_OTHER_MONTHLY_HIWI : PB_OTHER_MONTHLY_TVL;
+    const otherMonthly = pbOtherExpenses(isHiwi).average;
+    pbSetText('calcOtherExpenses', pbEuro(otherMonthly));
 
     try {
         let net;
@@ -1126,7 +1218,6 @@ function pbRecalculate(save = true) {
 
         pbSetText('calcNetIncome', pbEuro(net));
         pbSetText('calcWarmRent', pbEuro(warmRent));
-        pbSetText('calcOtherExpenses', pbEuro(otherMonthly));
         pbSetText('calcCommuting', pbEuro(commuting.cost));
         pbSetText(
             'calcCommutingBasis',
@@ -1167,6 +1258,12 @@ if (rent) rent.addEventListener('input', () => pbRecalculate());
 if (commuteDistance) commuteDistance.addEventListener('input', () => pbRecalculate());
 if (officeDays) officeDays.addEventListener('change', () => pbRecalculate());
 if (rwthParking) rwthParking.addEventListener('change', () => pbRecalculate());
+
+document.getElementById('otherExpensePeriod')?.addEventListener('click', () => {
+    if (!PB_OTHER_PERIODS.october.months) return;
+    pbOtherPeriod = pbOtherPeriod === 'six' ? 'october' : 'six';
+    pbRecalculate();
+});
 
 pbRecalculate(false);
 </script>

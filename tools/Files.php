@@ -4,7 +4,7 @@
 
 require_once __DIR__ . '/../auth.php';
 
-const FILE_SHARE_DIR = '/work/www/uploads/file_transfers';
+const FILE_SHARE_DIR = __DIR__ . '/file_transfers';
 const FILE_SHARE_URL = '/tools/files';
 
 function file_share_h(string $value): string
