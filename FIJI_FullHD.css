@@ -14362,3 +14362,60 @@ body.faction-gallery-open { overflow: hidden; }
 #bizKategorienPage .biz-kategorien-sort span { opacity: .4; flex-shrink: 0; }
 #bizKategorienPage th[aria-sort] .biz-kategorien-sort span { opacity: 1; }
 #bizKategorienPage .biz-kategorien-sort:focus-visible { outline: 2px solid var(--primary); outline-offset: 3px; }
+
+/* Gym – Tageshistorie und parallele Trainings */
+#gymApp .gym-exercise-day-history {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 10px;
+}
+#gymApp .gym-exercise-day {
+    min-width: 0;
+    padding: 10px 12px;
+    border: 1px solid rgba(0, 0, 0, 0.1);
+    border-radius: var(--border-radius);
+    background: var(--bg-light);
+}
+#gymApp .gym-exercise-day-head {
+    display: flex;
+    flex-wrap: wrap;
+    justify-content: space-between;
+    align-items: baseline;
+    gap: 4px 8px;
+    font-size: 0.9rem;
+}
+#gymApp .gym-exercise-day-head > span,
+#gymApp .gym-exercise-day-empty {
+    color: #777;
+    font-size: 0.8rem;
+}
+#gymApp .gym-exercise-day-sets {
+    list-style: none;
+    padding: 0;
+    margin: 6px 0 0;
+    display: grid;
+    gap: 4px;
+}
+#gymApp .gym-exercise-day-sets li {
+    display: flex;
+    gap: 8px;
+    align-items: baseline;
+    font-size: 0.9rem;
+    font-variant-numeric: tabular-nums;
+}
+#gymApp .gym-exercise-day-sets li > span {
+    color: #777;
+    min-width: 1.4em;
+}
+#gymApp .gym-session-tools {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px;
+    margin: 0 0 12px;
+}
+#gymApp .gym-active-session-list {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+    justify-content: flex-end;
+}

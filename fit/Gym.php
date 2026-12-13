@@ -460,7 +460,7 @@ function gymGetExercise(mysqli $conn, int $exerciseId, bool $includeArchived = f
     return $row;
 }
 
-function gymGetActiveSession(mysqli $conn): ?array
+function gymGetActiveSessions(mysqli $conn): array
 {
     $result = $conn->query("
         SELECT s.id, s.plan_id, s.started_at, p.name AS plan_name, p.image_path AS plan_image_path
@@ -468,23 +468,69 @@ function gymGetActiveSession(mysqli $conn): ?array
         JOIN gym_plans p ON p.id = s.plan_id
         WHERE s.finished_at IS NULL
         ORDER BY s.started_at DESC, s.id DESC
-        LIMIT 1
     ");
-
-    if (!$result) {
-        return null;
-    }
-
-    $row = $result->fetch_assoc() ?: null;
-    $result->free();
-
-    if ($row) {
+    $sessions = [];
+    while ($row = $result->fetch_assoc()) {
         $row['id'] = (int)$row['id'];
         $row['plan_id'] = (int)$row['plan_id'];
-        $row['plan_image_url'] = gymPlanImageUrl((int)$row['plan_id'], $row['plan_image_path']);
+        $row['plan_image_url'] = gymPlanImageUrl($row['plan_id'], $row['plan_image_path']);
+        $sessions[] = $row;
     }
+    $result->free();
+    return $sessions;
+}
 
-    return $row;
+// Tatsächlich gespeicherte Sätze aller Trainings am jeweiligen Kalendertag.
+function gymGetExerciseDayHistory(mysqli $conn, int $exerciseId): array
+{
+    $today = date('Y-m-d');
+    $tomorrow = (new DateTimeImmutable($today))->modify('+1 day')->format('Y-m-d');
+    $stmt = $conn->prepare("
+        SELECT DATE(MAX(ss.created_at)) AS last_day
+        FROM gym_session_sets ss
+        JOIN gym_plan_exercises pe ON pe.id = ss.plan_exercise_id
+        WHERE pe.exercise_id = ? AND ss.created_at < ?
+    ");
+    $stmt->bind_param('is', $exerciseId, $today);
+    $stmt->execute();
+    $lastDay = $stmt->get_result()->fetch_assoc()['last_day'] ?? null;
+    $stmt->close();
+
+    $history = [
+        'today' => ['date' => $today, 'sets' => []],
+        'previous' => ['date' => $lastDay, 'sets' => []],
+    ];
+    $stmt = $conn->prepare("
+        SELECT ss.reps, ss.weight, ss.cardio_minutes, ss.cardio_distance_km,
+               ss.calories, ss.calories_manual, DATE(ss.created_at) AS training_day
+        FROM gym_session_sets ss
+        JOIN gym_plan_exercises pe ON pe.id = ss.plan_exercise_id
+        WHERE pe.exercise_id = ?
+          AND ((ss.created_at >= ? AND ss.created_at < ?) OR DATE(ss.created_at) = ?)
+        ORDER BY ss.created_at ASC, ss.id ASC
+    ");
+    $stmt->bind_param('isss', $exerciseId, $today, $tomorrow, $lastDay);
+    $stmt->execute();
+    foreach (gymFetchAll($stmt) as $row) {
+        $key = $row['training_day'] === $today ? 'today' : 'previous';
+        $row['calories_manual'] = !empty($row['calories_manual']);
+        $history[$key]['sets'][] = $row;
+    }
+    $stmt->close();
+    return $history;
+}
+
+// Session-spezifische Übungen ohne gespeicherte Sätze sind keine Historienanker.
+function gymCleanupExtraExercises(mysqli $conn, int $sessionId): void
+{
+    $stmt = $conn->prepare("
+        DELETE pe FROM gym_plan_exercises pe
+        LEFT JOIN gym_session_sets ss ON ss.plan_exercise_id = pe.id
+        WHERE pe.extra_session_id = ? AND ss.id IS NULL
+    ");
+    $stmt->bind_param('i', $sessionId);
+    $stmt->execute();
+    $stmt->close();
 }
 
 function gymGetPlanDetail(mysqli $conn, int $planId, bool $includeArchived = false): ?array
@@ -612,7 +658,7 @@ function gymGetSessionDetail(mysqli $conn, int $sessionId): ?array
                   WHERE ss.session_id = ?
                     AND ss.plan_exercise_id = pe.id
               )
-            ORDER BY pe.sort_order ASC, pe.id ASC
+            ORDER BY (pe.extra_session_id IS NOT NULL) ASC, pe.sort_order ASC, pe.id ASC
         ");
         $stmt->bind_param('ii', $planId, $sessionId);
     } else {
@@ -630,10 +676,10 @@ function gymGetSessionDetail(mysqli $conn, int $sessionId): ?array
             FROM gym_plan_exercises pe
             JOIN gym_exercises e ON e.id = pe.exercise_id
             WHERE pe.plan_id = ?
-              AND pe.is_archived = 0
-            ORDER BY pe.sort_order ASC, pe.id ASC
+              AND (pe.is_archived = 0 OR pe.extra_session_id = ?)
+            ORDER BY (pe.extra_session_id IS NOT NULL) ASC, pe.sort_order ASC, pe.id ASC
         ");
-        $stmt->bind_param('i', $planId);
+        $stmt->bind_param('ii', $planId, $sessionId);
     }
     $stmt->execute();
     $exerciseRows = gymFetchAll($stmt);
@@ -681,12 +727,12 @@ function gymGetSessionDetail(mysqli $conn, int $sessionId): ?array
             JOIN gym_plan_exercises old_pe ON old_pe.id = ss.plan_exercise_id
             WHERE old_pe.exercise_id = ?
               AND s.id <> ?
-              AND s.started_at < ?
+              AND (s.started_at < ? OR (s.started_at = ? AND s.id < ?))
             GROUP BY s.id, s.started_at
             ORDER BY s.started_at DESC, s.id DESC
             LIMIT 1
         ");
-        $stmt->bind_param('iis', $exerciseId, $sessionId, $session['started_at']);
+        $stmt->bind_param('iissi', $exerciseId, $sessionId, $session['started_at'], $session['started_at'], $sessionId);
         $stmt->execute();
         $previousSession = $stmt->get_result()->fetch_assoc() ?: null;
         $stmt->close();
@@ -726,13 +772,10 @@ function gymGetSessionDetail(mysqli $conn, int $sessionId): ?array
             unset($previousSet);
         }
 
-        // Die Anzahl der beim Öffnen angezeigten Sätze kommt nicht mehr aus dem
-        // Trainingsplan. Für Kraft wird die Anzahl des letzten Trainings derselben
-        // Übung übernommen. Ohne Historie starten Kraftübungen mit 3 Sätzen.
+        // Kraftübungen starten immer mit 3 Sätzen, unabhängig von der Historie.
+        // Bereits gespeicherte zusätzliche Sätze bleiben über $maxCurrentSet sichtbar.
         // Kardio bleibt ein einzelner Eintrag.
-        $baseSetCount = $exerciseRow['type'] === 'kardio'
-            ? 1
-            : ($previousSets ? count($previousSets) : 3);
+        $baseSetCount = $exerciseRow['type'] === 'kardio' ? 1 : 3;
 
         $exerciseMuscles = gymGetExerciseMuscles($conn, $exerciseId);
 
@@ -998,7 +1041,7 @@ if ($api !== '') {
                 'upload_max_label' => round(gymEffectiveUploadLimit() / 1024 / 1024, 1) . ' MiB',
                 'plans' => $plans,
                 'exercises' => $exercises,
-                'active_session' => gymGetActiveSession($fitconn),
+                'active_sessions' => gymGetActiveSessions($fitconn),
             ]);
         }
 
@@ -1129,6 +1172,7 @@ if ($api !== '') {
                 'used_in_plans' => $usedInPlans,
                 'direct_previous' => $directPrevious,
                 'direct_previous_when' => $directPreviousWhen,
+                'day_history' => gymGetExerciseDayHistory($fitconn, $exerciseId),
             ]);
         }
 
@@ -1442,7 +1486,7 @@ if ($api !== '') {
                         $stmt = $fitconn->prepare("
                             SELECT id
                             FROM gym_plan_exercises
-                            WHERE id = ? AND plan_id = ? AND exercise_id = ?
+                            WHERE id = ? AND plan_id = ? AND exercise_id = ? AND extra_session_id IS NULL
                             LIMIT 1
                         ");
                         $stmt->bind_param('iii', $planExerciseId, $planId, $exerciseId);
@@ -1677,18 +1721,94 @@ if ($api !== '') {
                 gymError('Der Trainingsplan enthält keine Übungen.');
             }
 
-            $active = gymGetActiveSession($fitconn);
-            if ($active) {
-                gymJson(['ok' => true, 'session' => gymGetSessionDetail($fitconn, (int)$active['id']), 'resumed' => true]);
+            $fitconn->begin_transaction();
+            try {
+                $stmt = $fitconn->prepare("SELECT id FROM gym_plans WHERE id = ? FOR UPDATE");
+                $stmt->bind_param('i', $planId);
+                $stmt->execute();
+                $stmt->get_result()->fetch_assoc();
+                $stmt->close();
+
+                $stmt = $fitconn->prepare("SELECT id FROM gym_sessions WHERE plan_id = ? AND finished_at IS NULL ORDER BY id DESC LIMIT 1");
+                $stmt->bind_param('i', $planId);
+                $stmt->execute();
+                $active = $stmt->get_result()->fetch_assoc();
+                $stmt->close();
+                $resumed = (bool)$active;
+                if ($active) {
+                    $sessionId = (int)$active['id'];
+                } else {
+                    $stmt = $fitconn->prepare("INSERT INTO gym_sessions (plan_id) VALUES (?)");
+                    $stmt->bind_param('i', $planId);
+                    $stmt->execute();
+                    $sessionId = (int)$fitconn->insert_id;
+                    $stmt->close();
+                }
+                $fitconn->commit();
+            } catch (Throwable $e) {
+                $fitconn->rollback();
+                throw $e;
+            }
+            gymJson(['ok' => true, 'session' => gymGetSessionDetail($fitconn, $sessionId), 'resumed' => $resumed]);
+        }
+
+        if ($api === 'session_add_exercise') {
+            $data = gymRequestData();
+            gymRequirePostCsrf($data);
+            $sessionId = (int)($data['session_id'] ?? 0);
+            $exerciseId = (int)($data['exercise_id'] ?? 0);
+            if ($sessionId <= 0 || !gymGetExercise($fitconn, $exerciseId)) {
+                gymError('Training oder Übung nicht gefunden.', 404);
             }
 
-            $stmt = $fitconn->prepare("INSERT INTO gym_sessions (plan_id) VALUES (?)");
-            $stmt->bind_param('i', $planId);
-            $stmt->execute();
-            $sessionId = (int)$fitconn->insert_id;
-            $stmt->close();
-
-            gymJson(['ok' => true, 'session' => gymGetSessionDetail($fitconn, $sessionId), 'resumed' => false]);
+            $fitconn->begin_transaction();
+            try {
+                $stmt = $fitconn->prepare("SELECT plan_id FROM gym_sessions WHERE id = ? AND finished_at IS NULL FOR UPDATE");
+                $stmt->bind_param('i', $sessionId);
+                $stmt->execute();
+                $session = $stmt->get_result()->fetch_assoc();
+                $stmt->close();
+                if (!$session) {
+                    $fitconn->rollback();
+                    gymError('Laufendes Training nicht gefunden.', 409);
+                }
+                $planId = (int)$session['plan_id'];
+                $stmt = $fitconn->prepare("
+                    SELECT id, exercise_id, sort_order FROM gym_plan_exercises
+                    WHERE plan_id = ? AND (is_archived = 0 OR extra_session_id = ?)
+                ");
+                $stmt->bind_param('ii', $planId, $sessionId);
+                $stmt->execute();
+                $rows = gymFetchAll($stmt);
+                $stmt->close();
+                $sortOrder = 0;
+                foreach ($rows as $row) {
+                    if ((int)$row['exercise_id'] === $exerciseId) {
+                        $fitconn->rollback();
+                        gymError('Die Übung ist bereits in diesem Training enthalten.', 409);
+                    }
+                    $sortOrder = max($sortOrder, (int)$row['sort_order'] + 1);
+                }
+                if (count($rows) >= 100) {
+                    $fitconn->rollback();
+                    gymError('Zu viele Übungen im Training.');
+                }
+                // Archiviert, damit dieser Eintrag niemals Bestandteil des Stammplans wird.
+                // Der bestehende Fremdschlüssel der Sätze bleibt unverändert nutzbar.
+                $stmt = $fitconn->prepare("
+                    INSERT INTO gym_plan_exercises (plan_id, exercise_id, sort_order, is_archived, extra_session_id)
+                    VALUES (?, ?, ?, 1, ?)
+                ");
+                $stmt->bind_param('iiii', $planId, $exerciseId, $sortOrder, $sessionId);
+                $stmt->execute();
+                $planExerciseId = (int)$fitconn->insert_id;
+                $stmt->close();
+                $fitconn->commit();
+            } catch (Throwable $e) {
+                $fitconn->rollback();
+                throw $e;
+            }
+            gymJson(['ok' => true, 'session' => gymGetSessionDetail($fitconn, $sessionId), 'plan_exercise_id' => $planExerciseId]);
         }
 
         if ($api === 'save_set') {
@@ -1716,6 +1836,8 @@ if ($api !== '') {
                 JOIN gym_plan_exercises pe ON pe.id = ? AND pe.plan_id = s.plan_id
                 JOIN gym_exercises e ON e.id = pe.exercise_id
                 WHERE s.id = ?
+                  AND (s.finished_at IS NOT NULL OR pe.is_archived = 0 OR pe.extra_session_id = s.id)
+                  AND (pe.extra_session_id IS NULL OR pe.extra_session_id = s.id)
                 LIMIT 1
             ");
             $stmt->bind_param('ii', $planExerciseId, $sessionId);
@@ -1902,6 +2024,7 @@ if ($api !== '') {
                     $stmt->bind_param('i', $sessionId);
                     $stmt->execute();
                     $stmt->close();
+                    gymCleanupExtraExercises($fitconn, $sessionId);
 
                     // Interne Schnell-Pläne bleiben grundsätzlich Soft-Delete und
                     // tauchen daher niemals in der normalen Planübersicht auf.
@@ -1981,6 +2104,7 @@ if ($api !== '') {
                 $stmt->bind_param('i', $sessionId);
                 $stmt->execute();
                 $stmt->close();
+                gymCleanupExtraExercises($fitconn, $sessionId);
 
                 $stmt = $fitconn->prepare("UPDATE gym_plans SET is_archived = 1 WHERE id = ? AND is_quick = 1");
                 $stmt->bind_param('i', $planId);
@@ -2036,6 +2160,7 @@ if ($api !== '') {
                 $stmt->bind_param('i', $sessionId);
                 $stmt->execute();
                 $stmt->close();
+                gymCleanupExtraExercises($fitconn, $sessionId);
 
                 if (!empty($sessionMeta['is_quick'])) {
                     $stmt = $fitconn->prepare("UPDATE gym_plans SET is_archived = 1 WHERE id = ?");
@@ -2065,6 +2190,7 @@ if ($api !== '') {
                 gymError('Training nicht gefunden oder bereits abgeschlossen.', 409);
             }
 
+            gymCleanupExtraExercises($fitconn, $sessionId);
             if (!empty($sessionMeta['is_quick'])) {
                 // Der interne Ein-Übungs-Plan ist nach Abschluss nur noch Historienanker.
                 $stmt = $fitconn->prepare("UPDATE gym_plans SET is_archived = 1 WHERE id = ?");
@@ -2106,6 +2232,7 @@ if ($api !== '') {
             $stmt->execute();
             $affected = $stmt->affected_rows;
             $stmt->close();
+            gymCleanupExtraExercises($fitconn, $sessionId);
 
             if ($affected < 1) {
                 gymError('Laufendes Training nicht gefunden.', 404);
@@ -2284,7 +2411,7 @@ require_once __DIR__ . '/../navbar.php';
     function formatSet(set, exercise) {
         if (!set) return '—';
         if (exercise?.type === 'kardio') {
-            const base = cardioMode(exercise) === 'strecke'
+            const base = set.cardio_distance_km != null
                 ? `${formatNumber(set.cardio_distance_km)} km`
                 : `${formatNumber(set.cardio_minutes, 0)} min`;
             const kcal = set.calories !== null && set.calories !== undefined
@@ -2472,6 +2599,7 @@ require_once __DIR__ . '/../navbar.php';
         }
         state.route = { ...route };
         await renderRoute();
+        window.scrollTo(0, 0);
     }
 
     async function goBack() {
@@ -2479,6 +2607,7 @@ require_once __DIR__ . '/../navbar.php';
         if (previous) {
             state.route = previous;
             await renderRoute();
+            window.scrollTo(0, 0);
             return;
         }
         await navigate({ name: 'overview', tab: state.route.tab || 'plans' }, { noHistory: true });
@@ -2496,20 +2625,18 @@ require_once __DIR__ . '/../navbar.php';
     }
 
     function renderActiveSessionBanner() {
-        const active = state.bootstrap?.active_session;
-        if (!active || state.route?.name === 'session' || state.route?.name === 'session_exercise') {
+        const active = state.bootstrap?.active_sessions || [];
+        if (!active.length || state.route?.name === 'session' || state.route?.name === 'session_exercise') {
             activeSessionBanner.hidden = true;
             activeSessionBanner.innerHTML = '';
             return;
         }
-
         activeSessionBanner.hidden = false;
         activeSessionBanner.innerHTML = `
-            <div>
-                <strong>Laufendes Training:</strong>
-                <span>${escapeHtml(active.plan_name)}</span>
+            <strong>${active.length === 1 ? 'Laufendes Training' : 'Laufende Trainings'}</strong>
+            <div class="gym-active-session-list">
+                ${active.map(session => `<button type="button" class="gym-button gym-button-small" data-action="resume-active" data-session-id="${Number(session.id)}">${escapeHtml(session.plan_name)} fortsetzen</button>`).join('')}
             </div>
-            <button type="button" class="gym-button gym-button-small" data-action="resume-active">Fortsetzen</button>
         `;
     }
 
@@ -2650,8 +2777,7 @@ require_once __DIR__ . '/../navbar.php';
         const data = await apiGet('plan_detail', { id: planId });
         state.currentPlan = data.plan;
         const plan = data.plan;
-        const active = state.bootstrap?.active_session;
-        const activeForPlan = active && Number(active.plan_id) === Number(plan.id);
+        const activeForPlan = (state.bootstrap?.active_sessions || []).find(active => Number(active.plan_id) === Number(plan.id));
 
         setHeader(plan.name, (plan.days || []).map(day => state.bootstrap.weekdays[day] || weekdayShort[day]).join(' · '), true, false);
         renderActiveSessionBanner();
@@ -2662,7 +2788,7 @@ require_once __DIR__ . '/../navbar.php';
                     ${planImageMarkup(plan, 'gym-plan-hero-image')}
                     <div class="gym-plan-hero-copy">
                         <div class="gym-detail-actions">
-                            <button type="button" class="gym-button" data-action="${activeForPlan ? 'resume-active' : 'start-plan'}" data-plan-id="${plan.id}">
+                            <button type="button" class="gym-button" data-action="${activeForPlan ? 'resume-active' : 'start-plan'}" data-plan-id="${plan.id}" data-session-id="${activeForPlan?.id || ''}">
                                 ${activeForPlan ? 'Training fortsetzen' : 'Training starten'}
                             </button>
                             <button type="button" class="gym-button gym-button-secondary" data-action="edit-plan" data-plan-id="${plan.id}" ${activeForPlan ? 'disabled title="Laufendes Training zuerst abschließen oder abbrechen"' : ''}>Bearbeiten</button>
@@ -2707,6 +2833,16 @@ require_once __DIR__ . '/../navbar.php';
         setHeader(exercise.name, exercise.type === 'kardio' ? 'Kardio' : 'Krafttraining', true, false);
         renderActiveSessionBanner();
 
+        const history = data.day_history || {};
+        const historyDay = (day, label) => {
+            const sets = day?.sets || [];
+            const date = day?.date ? day.date.split('-').reverse().join('.') : '';
+            return `<div class="gym-exercise-day">
+                <div class="gym-exercise-day-head"><strong>${label}${date ? ` · ${escapeHtml(date)}` : ''}</strong><span>${sets.length} ${sets.length === 1 ? 'Satz' : 'Sätze'}</span></div>
+                ${sets.length ? `<ol class="gym-exercise-day-sets">${sets.map((set, i) => `<li><span>${i + 1}.</span><strong>${escapeHtml(formatSet(set, exercise))}</strong></li>`).join('')}</ol>` : '<span class="gym-exercise-day-empty">Keine Einträge</span>'}
+            </div>`;
+        };
+
         const directCardioEntry = exercise.type === 'kardio'
             ? (cardioMode(exercise) === 'strecke' ? `
                 <label class="gym-field">
@@ -2738,6 +2874,10 @@ require_once __DIR__ . '/../navbar.php';
                             <button type="button" class="gym-button gym-button-danger-outline" data-action="delete-exercise" data-exercise-id="${exercise.id}">Löschen</button>
                         </div>
 
+                        <div class="gym-exercise-day-history">
+                            ${historyDay(history.previous, 'Letzter Trainingstag')}
+                            ${historyDay(history.today, 'Heute')}
+                        </div>
                         <div class="gym-direct-entry-section">
                             <form id="gymQuickEntryForm" class="gym-form gym-direct-entry-form" data-exercise-id="${exercise.id}" novalidate>
                                 ${exercise.type === 'kardio' ? `
@@ -2822,14 +2962,6 @@ require_once __DIR__ . '/../navbar.php';
     async function loadSession(sessionId) {
         const data = await apiGet('session_detail', { id: sessionId });
         state.currentSession = data.session;
-        if (state.bootstrap && !data.session.is_finished) {
-            state.bootstrap.active_session = {
-                id: data.session.id,
-                plan_id: data.session.plan_id,
-                plan_name: data.session.plan_name,
-                started_at: data.session.started_at
-            };
-        }
         return data.session;
     }
 
@@ -2862,6 +2994,13 @@ require_once __DIR__ . '/../navbar.php';
                 </div>
             </section>
 
+            ${session.is_finished ? '' : `
+                <div class="gym-session-tools">
+                    <button type="button" class="gym-button gym-button-secondary" data-action="session-add-exercise">+ Übung</button>
+                    <button type="button" class="gym-button gym-button-secondary" data-action="session-overview">Alle Trainings</button>
+                    ${(state.bootstrap?.active_sessions || []).filter(item => Number(item.id) !== Number(session.id)).map(item => `<button type="button" class="gym-button gym-button-secondary" data-action="resume-active" data-session-id="${Number(item.id)}">${escapeHtml(item.plan_name)} ›</button>`).join('')}
+                </div>
+            `}
             <div class="gym-workout-exercise-list">
                 ${session.exercises.map((exercise, index) => `
                     <article class="gym-workout-exercise-card ${exercise.current_sets.length ? 'has-data' : ''}" data-session-exercise-id="${exercise.plan_exercise_id}">
@@ -2894,6 +3033,16 @@ require_once __DIR__ . '/../navbar.php';
 
     function findSessionExercise(planExerciseId) {
         return state.currentSession?.exercises?.find(exercise => Number(exercise.plan_exercise_id) === Number(planExerciseId)) || null;
+    }
+
+    function extraSetKey(planExerciseId) {
+        return `${state.currentSession?.id}:${Number(planExerciseId)}`;
+    }
+
+    function clearExtraSets(sessionId) {
+        for (const key of state.extraSetCounts.keys()) {
+            if (key.startsWith(`${sessionId}:`)) state.extraSetCounts.delete(key);
+        }
     }
 
     function currentSetByNumber(exercise, number) {
@@ -2945,7 +3094,7 @@ require_once __DIR__ . '/../navbar.php';
         setHeader(exercise.name, `Übersicht Sets · ${exercise.previous_when}`, true, false);
         activeSessionBanner.hidden = true;
 
-        const extra = state.extraSetCounts.get(Number(planExerciseId)) || 0;
+        const extra = state.extraSetCounts.get(extraSetKey(planExerciseId)) || 0;
         const finishedSetNumbers = (exercise.current_sets || [])
             .map(set => Number(set.set_number))
             .filter(number => Number.isFinite(number) && number > 0)
@@ -2957,7 +3106,7 @@ require_once __DIR__ . '/../navbar.php';
                 {
                     length: exercise.type === 'kardio'
                         ? 1
-                        : Math.max(1, Number(exercise.display_set_count || 3) + extra)
+                        : Math.max(1, Number(exercise.display_set_count || 3), extra)
                 },
                 (_, index) => index + 1
             );
@@ -2978,7 +3127,7 @@ require_once __DIR__ . '/../navbar.php';
                     </div>
                     <div class="gym-set-columns">
                         <div>
-                            <span>${escapeHtml(prefill.source)}</span>
+                            <span>${escapeHtml(previousSetByNumber(exercise, setNumber) ? 'Letztes Mal' : prefill.source)}</span>
                             <strong>${escapeHtml(formatSet(previous, exercise))}</strong>
                         </div>
                         <div>
@@ -3025,6 +3174,7 @@ require_once __DIR__ . '/../navbar.php';
     }
 
     async function renderRoute() {
+        app.classList.toggle('gym-in-session-exercise', state.route.name === 'session_exercise');
         renderActiveSessionBanner();
         try {
             if (!state.bootstrap) {
@@ -3786,14 +3936,7 @@ require_once __DIR__ . '/../navbar.php';
         showToast('Starte Training …', 'info', 0);
         const data = await apiPost('start_session', { plan_id: planId });
         state.currentSession = data.session;
-        if (state.bootstrap) {
-            state.bootstrap.active_session = {
-                id: data.session.id,
-                plan_id: data.session.plan_id,
-                plan_name: data.session.plan_name,
-                started_at: data.session.started_at
-            };
-        }
+        await refreshBootstrap();
 
         const firstExercise = data.session?.exercises?.[0] || null;
         if (!data.resumed && firstExercise) {
@@ -3970,11 +4113,49 @@ require_once __DIR__ . '/../navbar.php';
         }
     }
 
-    async function resumeActive() {
-        const active = state.bootstrap?.active_session;
-        if (!active) return;
+    async function resumeActive(sessionId) {
+        if (!sessionId) return;
         state.history = [];
-        await navigate({ name: 'session', sessionId: active.id }, { noHistory: true });
+        await navigate({ name: 'session', sessionId: Number(sessionId) }, { noHistory: true });
+    }
+
+    function openSessionExercisePicker() {
+        const session = state.currentSession;
+        if (!session || session.is_finished) return;
+        const used = new Set(session.exercises.map(exercise => Number(exercise.exercise_id)));
+        const available = (state.bootstrap?.exercises || []).filter(exercise => !used.has(Number(exercise.id)));
+        openModal(`
+            <form id="gymSessionAddExerciseForm" class="gym-form" data-session-id="${Number(session.id)}">
+                <h2 id="gymModalTitle">Übung zum Training hinzufügen</h2>
+                <label class="gym-field"><span>Übung</span>
+                    <select name="exercise_id" required>
+                        <option value="">Bitte auswählen</option>
+                        ${available.map(exercise => `<option value="${Number(exercise.id)}">${escapeHtml(exercise.name)}</option>`).join('')}
+                    </select>
+                </label>
+                ${available.length ? '' : '<div class="gym-inline-empty">Alle vorhandenen Übungen sind bereits enthalten.</div>'}
+                <div class="gym-modal-actions">
+                    <button type="submit" class="gym-button" ${available.length ? '' : 'disabled'}>Hinzufügen</button>
+                </div>
+            </form>
+        `, { autoFocus: false });
+    }
+
+    async function addSessionExercise(form) {
+        const sessionId = Number(form.dataset.sessionId);
+        const exerciseId = Number(form.elements.exercise_id.value);
+        if (!exerciseId || !sessionId) return;
+        const button = form.querySelector('button[type="submit"]');
+        button.disabled = true;
+        try {
+            const data = await apiPost('session_add_exercise', { session_id: sessionId, exercise_id: exerciseId });
+            state.currentSession = data.session;
+            closeModal();
+            await navigate({ name: 'session_exercise', sessionId, planExerciseId: data.plan_exercise_id });
+            showToast('Übung hinzugefügt.', 'success');
+        } finally {
+            button.disabled = false;
+        }
     }
 
     async function saveSetForm(form) {
@@ -4015,7 +4196,6 @@ require_once __DIR__ . '/../navbar.php';
         const data = await apiPost('save_set', payload);
         state.currentSession = data.session;
         if (wasFinishedLog) state.logs = null;
-        state.extraSetCounts.set(planExerciseId, 0);
         closeModal();
         await renderSessionExercise(planExerciseId);
         showToast(wasFinishedLog ? 'Log erfolgreich gespeichert.' : 'Satz erfolgreich gespeichert.', 'success');
@@ -4037,9 +4217,9 @@ require_once __DIR__ . '/../navbar.php';
         closeModal();
 
         if (data.session_deleted) {
+            clearExtraSets(state.currentSession.id);
             state.currentSession = null;
             state.currentSessionExerciseId = null;
-            state.extraSetCounts.clear();
             await refreshBootstrap();
             state.history = [];
             await navigate({ name: 'overview', tab: 'logs' }, { noHistory: true });
@@ -4069,9 +4249,9 @@ require_once __DIR__ . '/../navbar.php';
         state.logs = null;
 
         if (data.session_deleted) {
+            clearExtraSets(state.currentSession.id);
             state.currentSession = null;
             state.currentSessionExerciseId = null;
-            state.extraSetCounts.clear();
             await refreshBootstrap();
             state.history = [];
             await navigate({ name: 'overview', tab: 'logs' }, { noHistory: true });
@@ -4086,29 +4266,37 @@ require_once __DIR__ . '/../navbar.php';
         showToast('Übung aus dem Log gelöscht.', 'success');
     }
 
+    let finishingSession = false;
     async function finishSession() {
-        if (!state.currentSession) return;
+        if (!state.currentSession || state.currentSession.is_finished || finishingSession) return;
         const wasQuick = Boolean(state.currentSession.is_quick);
-        if (!confirm(wasQuick ? 'Einzelübung jetzt abschließen?' : 'Training jetzt abschließen?')) return;
-
+        finishingSession = true;
+        const button = view.querySelector('[data-action="finish-session"]');
+        if (button) button.disabled = true;
+        try {
         const data = await apiPost('finish_session', { session_id: state.currentSession.id });
         state.logs = null;
         await refreshBootstrap();
 
         if (data.session_deleted) {
+            clearExtraSets(state.currentSession.id);
             state.currentSession = null;
             state.currentSessionExerciseId = null;
-            state.extraSetCounts.clear();
             state.history = [];
             await navigate({ name: 'overview', tab: wasQuick ? 'exercises' : 'plans' }, { noHistory: true });
             showToast('Leeres Training verworfen.', 'success');
             return;
         }
 
+        clearExtraSets(state.currentSession.id);
         state.currentSession = data.session;
         showToast(state.currentSession.is_quick ? 'Einzelübung gespeichert.' : 'Training erfolgreich abgeschlossen.', 'success');
         state.history = [];
         await navigate({ name: 'session', sessionId: data.session.id, tab: 'logs' }, { noHistory: true });
+        } finally {
+            finishingSession = false;
+            if (button) button.disabled = false;
+        }
     }
 
     async function cancelSession() {
@@ -4119,9 +4307,9 @@ require_once __DIR__ . '/../navbar.php';
             : 'Training wirklich abbrechen? Alle heute erfassten Sätze dieses Trainings werden gelöscht.')) return;
 
         await apiPost('cancel_session', { session_id: state.currentSession.id });
+        clearExtraSets(state.currentSession.id);
         state.currentSession = null;
         state.currentSessionExerciseId = null;
-        state.extraSetCounts.clear();
         await refreshBootstrap();
         state.history = [];
         await navigate({ name: 'overview', tab: wasQuick ? 'exercises' : 'plans' }, { noHistory: true });
@@ -4200,7 +4388,8 @@ require_once __DIR__ . '/../navbar.php';
     });
 
     activeSessionBanner.addEventListener('click', event => {
-        if (event.target.closest('[data-action="resume-active"]')) resumeActive();
+        const button = event.target.closest('[data-action="resume-active"]');
+        if (button) resumeActive(Number(button.dataset.sessionId));
     });
 
     modalBody.addEventListener('change', event => {
@@ -4237,6 +4426,8 @@ require_once __DIR__ . '/../navbar.php';
                 await saveExerciseForm(form);
             } else if (form.id === 'gymPlanForm') {
                 await savePlanForm(form);
+            } else if (form.id === 'gymSessionAddExerciseForm') {
+                await addSessionExercise(form);
             } else if (form.id === 'gymSetForm') {
                 await saveSetForm(form);
             }
@@ -4396,8 +4587,14 @@ require_once __DIR__ . '/../navbar.php';
                     state.bootstrap = null;
                     return renderRoute();
                 }
-                if (action === 'resume-active') return resumeActive();
-                if (action === 'start-plan') return startPlan(Number(actionEl.dataset.planId));
+                if (action === 'resume-active') return await resumeActive(Number(actionEl.dataset.sessionId));
+                if (action === 'start-plan') return await startPlan(Number(actionEl.dataset.planId));
+                if (action === 'session-add-exercise') return openSessionExercisePicker();
+                if (action === 'session-overview') {
+                    state.history = [];
+                    await refreshBootstrap();
+                    return navigate({ name: 'overview', tab: 'plans' }, { noHistory: true });
+                }
                 if (action === 'edit-plan') {
                     const planId = Number(actionEl.dataset.planId);
                     const data = await apiGet('plan_detail', { id: planId });
@@ -4412,14 +4609,19 @@ require_once __DIR__ . '/../navbar.php';
                 if (action === 'delete-exercise') return deleteExercise(Number(actionEl.dataset.exerciseId));
                 if (action === 'add-set') {
                     const id = Number(state.currentSessionExerciseId);
-                    const current = state.extraSetCounts.get(id) || 0;
-                    state.extraSetCounts.set(id, current + 1);
+                    const key = extraSetKey(id);
+                    const exercise = findSessionExercise(id);
+                    if (!exercise) return;
+                    const current = Math.max(Number(exercise.display_set_count || 3), state.extraSetCounts.get(key) || 0);
+                    if (current >= 100) return;
+                    state.extraSetCounts.set(key, current + 1);
                     return renderSessionExercise(id);
                 }
                 if (action === 'back-to-session') {
-                    return navigate({ name: 'session', sessionId: state.currentSession.id });
+                    state.history = [];
+                    return navigate({ name: 'session', sessionId: state.currentSession.id }, { noHistory: true });
                 }
-                if (action === 'finish-session') return finishSession();
+                if (action === 'finish-session') return await finishSession();
                 if (action === 'delete-log-exercise') return deleteLogExercise();
                 if (action === 'cancel-session') return cancelSession();
                 if (action === 'session-to-logs') {
