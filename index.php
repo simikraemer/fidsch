@@ -57,6 +57,7 @@ $routesSci = [
     'studienplan' => 'LifePublic.php',
     'yolo'        => 'YOLO.php',
     'anki'        => 'Anki.php',
+    'vokabel'     => 'Vokabel.php',
 ];
 
 $routesCheck = [

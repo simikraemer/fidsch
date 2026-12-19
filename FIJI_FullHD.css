@@ -14419,3 +14419,453 @@ body.faction-gallery-open { overflow: hidden; }
     gap: 6px;
     justify-content: flex-end;
 }
+
+/* ========================================================================== */
+/* Vokabel / sci/Vokabel.php                                                  */
+/* ========================================================================== */
+
+#vokabelApp {
+    max-width: 1680px;
+    width: calc(100% - 32px);
+    height: calc(100vh - 100px);
+    height: calc(100dvh - 100px);
+    min-height: 580px;
+    margin: 0 auto;
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+    box-sizing: border-box;
+}
+
+#vokabelApp *,
+#vokabelApp *::before,
+#vokabelApp *::after {
+    box-sizing: border-box;
+}
+
+#vokabelApp [hidden] { display: none !important; }
+
+#vokabelApp h1 {
+    margin: 0;
+    font-size: clamp(1.6rem, 2vw, 2.1rem);
+    line-height: 1.12;
+}
+
+#vokabelApp h2 { margin: 0; font-size: 1.2rem; }
+
+#vokabelApp .vq-header,
+#vokabelApp .vq-header-actions,
+#vokabelApp .vq-setup,
+#vokabelApp .vq-promptline,
+#vokabelApp .vq-mapbar,
+#vokabelApp .vq-footer,
+#vokabelApp .vq-result {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+}
+
+#vokabelApp .vq-header {
+    flex: 0 0 auto;
+    justify-content: space-between;
+    flex-wrap: wrap;
+    min-height: 40px;
+}
+
+#vokabelApp .vq-header-actions {
+    justify-content: flex-end;
+    flex-wrap: wrap;
+    gap: 14px;
+}
+
+#vokabelApp .vq-setup select {
+    width: auto;
+    min-width: 148px;
+    margin: 0;
+    color: var(--text);
+    background-color: #fff;
+    min-height: 38px;
+}
+
+#vokabelApp button {
+    width: auto;
+    min-height: 36px;
+    padding: 8px 13px;
+    margin: 0;
+    box-shadow: none;
+    font-size: .9rem;
+}
+
+#vokabelApp button:disabled {
+    opacity: .48;
+    cursor: not-allowed;
+}
+
+#vokabelApp button:focus-visible,
+#vokabelApp select:focus-visible {
+    outline: 2px solid var(--primary-dark);
+    outline-offset: 2px;
+}
+
+#vokabelApp .vq-quiet,
+#vokabelApp .vq-secondary {
+    background: #fff;
+    color: var(--text);
+    border: 1px solid #d5ccc4;
+}
+
+#vokabelApp .vq-secondary {
+    color: var(--primary-dark);
+    border-color: var(--primary);
+}
+
+#vokabelApp .vq-quiet:hover:not(:disabled),
+#vokabelApp .vq-secondary:hover:not(:disabled) {
+    background: var(--bg-light);
+    border-color: var(--primary);
+}
+
+#vokabelApp #vqHistoryOpen {
+    display: inline-flex;
+    align-items: center;
+    gap: 9px;
+    padding: 7px 12px;
+    white-space: nowrap;
+}
+
+#vokabelApp #vqHistoryOpen strong {
+    color: var(--primary-dark);
+    font-size: 1.15rem;
+    font-variant-numeric: tabular-nums;
+}
+
+#vokabelApp .vq-history-link {
+    padding-left: 9px;
+    border-left: 1px solid #e8dfd7;
+    color: #71635a;
+    font-size: .82rem;
+}
+
+#vokabelApp .vq-card {
+    background: white;
+    border: 1px solid #e8dfd7;
+    border-radius: var(--border-radius);
+    box-shadow: 0 2px 8px #00000014;
+}
+
+#vokabelApp .vq-play {
+    min-height: 0;
+    flex: 1 1 0;
+    display: flex;
+    flex-direction: column;
+    overflow: hidden;
+}
+
+#vokabelApp .vq-promptline {
+    flex: 0 0 auto;
+    justify-content: space-between;
+    padding: 8px 16px;
+    gap: 16px;
+    min-height: 58px;
+}
+
+#vokabelApp .vq-prompt {
+    min-width: 0;
+    flex: 1 1 auto;
+}
+
+#vokabelApp .vq-prompt-meta {
+    display: flex;
+    align-items: baseline;
+    gap: 12px;
+}
+
+#vokabelApp #vqPromptLabel { flex-shrink: 0; }
+
+#vokabelApp .vq-label {
+    color: #77706a;
+    font-size: .77rem;
+    font-weight: 600;
+}
+
+#vokabelApp #vqCountry {
+    font-weight: 750;
+    font-size: clamp(1.25rem, 1.8vw, 1.8rem);
+    line-height: 1.15;
+    overflow-wrap: anywhere;
+}
+
+#vokabelApp .vq-stats {
+    display: flex;
+    align-items: center;
+    justify-content: flex-end;
+    flex-wrap: wrap;
+    gap: 20px;
+    white-space: nowrap;
+}
+
+#vokabelApp .vq-stat {
+    display: grid;
+    gap: 1px;
+    min-width: 60px;
+}
+
+#vokabelApp .vq-stat strong {
+    font-size: 1.13rem;
+    font-variant-numeric: tabular-nums;
+}
+
+#vokabelApp .vq-progress {
+    flex: 0 0 4px;
+    background: #f0e5da;
+    overflow: hidden;
+}
+
+#vokabelApp #vqProgress {
+    height: 100%;
+    width: 0;
+    background: var(--primary);
+    transition: width .18s ease;
+}
+
+#vokabelApp .vq-mapbar {
+    flex: 0 0 auto;
+    flex-wrap: wrap;
+    padding: 6px 12px;
+    gap: 5px;
+    border-bottom: 1px solid #e8dfd7;
+}
+
+#vokabelApp .vq-mapbar button {
+    min-height: 30px;
+    padding: 5px 10px;
+    font-size: .83rem;
+    transition: none;
+}
+
+/* Eigene Hover-Regel für den selektierten Ausschnitt: nicht weiß auf weiß. */
+#vokabelApp .vq-mapbar button[aria-pressed="true"],
+#vokabelApp .vq-mapbar button[aria-pressed="true"]:hover,
+#vokabelApp .vq-mapbar button[aria-pressed="true"]:focus-visible {
+    background: var(--primary-dark);
+    color: #fff;
+    border-color: var(--primary-dark);
+}
+
+#vokabelApp .vq-mapbox {
+    position: relative;
+    flex: 1 1 0;
+    min-height: 240px;
+    background: #dceaf0;
+    overflow: hidden;
+}
+
+/* Canvas ist absolut positioniert, damit seine Pixelgröße nicht die Flex-Höhe bestimmt. */
+#vokabelApp #vqCanvas {
+    position: absolute;
+    inset: 0;
+    display: block;
+    width: 100%;
+    height: 100%;
+    touch-action: none;
+    cursor: crosshair;
+    outline-offset: -3px;
+}
+
+#vokabelApp #vqCanvas.vq-dragging { cursor: grabbing; }
+
+#vokabelApp .vq-zoom {
+    position: absolute;
+    top: 10px;
+    right: 10px;
+    display: grid;
+    gap: 5px;
+}
+
+#vokabelApp .vq-zoom button {
+    width: 40px;
+    min-height: 40px;
+    padding: 0;
+    font-size: 1.45rem;
+    border: 1px solid #bacbd1;
+    box-shadow: 0 2px 5px #0002;
+}
+
+#vokabelApp .vq-map-overlay {
+    position: absolute;
+    inset: 0;
+    display: grid;
+    place-items: center;
+    padding: 24px;
+    text-align: center;
+    background: #dceaf0;
+    font-weight: 600;
+}
+
+#vokabelApp .vq-attribution {
+    position: absolute;
+    bottom: 4px;
+    right: 7px;
+    padding: 2px 4px;
+    color: #52616a;
+    font-size: .68rem;
+    background: #ffffffbd;
+    pointer-events: none;
+}
+
+#vokabelApp .vq-footer {
+    flex: 0 0 auto;
+    justify-content: space-between;
+    flex-wrap: wrap;
+    padding: 7px 12px;
+}
+
+#vokabelApp #vqFeedback {
+    min-width: 0;
+    color: #77706a;
+    font-size: .77rem;
+    font-weight: 600;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+}
+
+#vokabelApp #vqFeedback[data-tone="good"] { color: #287039; }
+#vokabelApp #vqFeedback[data-tone="bad"] { color: #a42626; }
+
+#vokabelApp .vq-actions {
+    display: flex;
+    flex: 0 0 auto;
+    flex-wrap: wrap;
+    gap: 6px;
+}
+
+#vokabelApp .vq-legend {
+    display: flex;
+    flex: 1 1 auto;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 5px 14px;
+    color: #665c54;
+    font-size: .76rem;
+}
+
+#vokabelApp .vq-legend span {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+}
+
+#vokabelApp .vq-dot {
+    display: inline-block;
+    width: 11px;
+    height: 11px;
+    border: 1px solid #8e887e;
+    border-radius: 3px;
+    flex-shrink: 0;
+}
+
+#vokabelApp .vq-result {
+    flex: 0 0 auto;
+    justify-content: space-between;
+    flex-wrap: wrap;
+    gap: 6px 10px;
+    padding: 8px 12px;
+    background: var(--bg-light);
+    border-top: 1px solid #e8dfd7;
+    font-size: .88rem;
+}
+
+#vokabelApp .vq-result > div {
+    display: flex;
+    align-items: baseline;
+    flex-wrap: wrap;
+    gap: 4px 10px;
+}
+
+#vokabelApp .vq-muted {
+    color: #756c64;
+    font-size: .83rem;
+}
+
+#vokabelApp .vq-err {
+    color: #a42626;
+    font-size: .88rem;
+}
+
+/* Native Dialog: oberhalb der Navbar, Fokusbegrenzung und Escape inklusive. */
+#vokabelApp #vqHistoryDialog {
+    width: min(1050px, calc(100% - 32px));
+    max-height: min(82vh, 760px);
+    max-height: min(82dvh, 760px);
+    margin: auto;
+    padding: 0;
+    border: 0;
+    border-top: 5px solid var(--primary);
+    border-radius: var(--border-radius);
+    background: #fff;
+    color: var(--text);
+    box-shadow: 0 14px 50px #0004;
+    overflow: hidden;
+}
+
+#vokabelApp #vqHistoryDialog[open] {
+    display: flex;
+    flex-direction: column;
+}
+
+#vokabelApp #vqHistoryDialog::backdrop { background: #0008; }
+body:has(#vqHistoryDialog[open]) { overflow: hidden; }
+
+#vokabelApp .vq-dialog-header {
+    flex: 0 0 auto;
+    display: flex;
+    align-items: flex-start;
+    justify-content: space-between;
+    gap: 12px;
+    padding: 16px 18px 12px;
+    border-bottom: 1px solid #e8dfd7;
+}
+
+#vokabelApp #vqHistorySummary { margin: 5px 0 0; }
+
+#vokabelApp #vqHistoryClose {
+    width: 36px;
+    min-height: 36px;
+    padding: 0;
+    font-size: 1.5rem;
+    line-height: 1;
+}
+
+#vokabelApp #vqHistoryNotice:not(:empty) { padding: 16px 18px; }
+
+#vokabelApp .vq-tablewrap {
+    overflow: auto;
+    min-height: 0;
+    margin: 0 12px 12px;
+}
+
+#vokabelApp table {
+    width: 100%;
+    border-collapse: separate;
+    border-spacing: 0;
+    font-size: .88rem;
+    white-space: nowrap;
+}
+
+#vokabelApp th,
+#vokabelApp td {
+    padding: 9px 10px;
+    text-align: left;
+    border-bottom: 1px solid #eee6de;
+}
+
+#vokabelApp th {
+    position: sticky;
+    top: 0;
+    background: var(--bg-light);
+    color: #63584d;
+    font-weight: 650;
+}
+
+#vokabelApp td { font-variant-numeric: tabular-nums; }
